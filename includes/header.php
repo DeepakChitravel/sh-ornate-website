@@ -2,7 +2,206 @@
 // C:\xampp\htdocs\sh-ornate-website\includes\header.php
 require_once __DIR__ . '/../config/database.php';
 
-// Built-in Live Search Suggestions Endpoint (with Product Images)
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+
+// =========================================================================
+// VERIFIED PURCHASE & REVIEW VALIDATION HELPERS (GLOBAL FOR ALL PAGES)
+// =========================================================================
+if (!function_exists('shEnsureReviewsTable')) {
+    function shEnsureReviewsTable(PDO $pdo): void {
+        static $checked = false;
+        if ($checked) return;
+        $checked = true;
+        try {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS `product_reviews` (
+                    `id` INT(11) UNSIGNED NOT NULL AUTO_INCREMENT,
+                    `product_id` INT(11) UNSIGNED NOT NULL,
+                    `customer_id` INT(11) UNSIGNED NOT NULL,
+                    `order_id` INT(11) UNSIGNED DEFAULT NULL,
+                    `order_type` ENUM('sale', 'rental') NOT NULL DEFAULT 'sale',
+                    `customer_name` VARCHAR(150) NOT NULL,
+                    `rating` TINYINT(1) UNSIGNED NOT NULL DEFAULT 5,
+                    `review_title` VARCHAR(200) DEFAULT NULL,
+                    `review_text` TEXT DEFAULT NULL,
+                    `verified_purchase` TINYINT(1) NOT NULL DEFAULT 1,
+                    `status` ENUM('approved', 'pending', 'rejected') NOT NULL DEFAULT 'approved',
+                    `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    `updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                    PRIMARY KEY (`id`),
+                    UNIQUE KEY `uniq_customer_product_order` (`customer_id`, `product_id`, `order_id`),
+                    KEY `idx_product_status` (`product_id`, `status`),
+                    KEY `idx_customer_id` (`customer_id`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            ");
+        } catch (Throwable $e) {}
+    }
+}
+
+if (!function_exists('shGetCustomerPurchasedItems')) {
+    /**
+     * Fetches ONLY orders & rentals where Admin has confirmed the order AND marked payment as 'paid'.
+     */
+    function shGetCustomerPurchasedItems(PDO $pdo, int $customerId): array {
+        if ($customerId <= 0) return [];
+        shEnsureReviewsTable($pdo);
+
+        $purchased = [];
+
+        // Allowed confirmed/completed statuses & paid payment status
+        $validStatuses = "('confirmed', 'completed', 'delivered', 'shipped', 'dispatched', 'active', 'picked_up', 'returned')";
+        $validPayments = "('paid', 'completed', 'captured', 'success')";
+
+        // 1. Sales Orders (`sales_orders` + `sales_order_items`) — ONLY Paid & Confirmed
+        try {
+            $sqlSales = "
+                SELECT
+                    o.id AS order_id,
+                    COALESCE(NULLIF(o.order_number, ''), CONCAT('ORD-', o.id)) AS order_ref,
+                    'sale' AS order_type,
+                    o.order_status AS order_status,
+                    o.payment_status AS payment_status,
+                    o.created_at AS ordered_at,
+                    NULL AS start_date,
+                    NULL AS end_date,
+                    0.00 AS security_deposit,
+                    i.product_id,
+                    COALESCE(i.quantity, 1) AS quantity,
+                    COALESCE(i.unit_price, i.total_price, 0.00) AS item_price,
+                    COALESCE(NULLIF(p.title, ''), CONCAT('Product #', i.product_id)) AS product_title,
+                    COALESCE(
+                        NULLIF(p.image_url, ''),
+                        (SELECT pi.image_path FROM `product_images` pi
+                         WHERE pi.product_id = i.product_id
+                         ORDER BY pi.is_primary DESC, pi.id ASC LIMIT 1),
+                        ''
+                    ) AS product_image,
+                    r.id AS review_id,
+                    r.rating AS review_rating,
+                    r.review_title AS review_title,
+                    r.review_text AS review_text
+                FROM `sales_orders` o
+                INNER JOIN `sales_order_items` i ON i.sales_order_id = o.id
+                LEFT JOIN `products` p ON p.id = i.product_id
+                LEFT JOIN `product_reviews` r
+                    ON r.product_id = i.product_id
+                   AND r.customer_id = o.customer_id
+                   AND r.order_type = 'sale'
+                   AND r.order_id = o.id
+                WHERE o.customer_id = :cid
+                  AND LOWER(TRIM(COALESCE(o.payment_status, ''))) IN {$validPayments}
+                  AND LOWER(TRIM(COALESCE(o.order_status, ''))) IN {$validStatuses}
+                ORDER BY o.id DESC
+            ";
+            $stmtSales = $pdo->prepare($sqlSales);
+            $stmtSales->execute([':cid' => $customerId]);
+            foreach ($stmtSales->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $purchased[] = $row;
+            }
+        } catch (Throwable $e) {
+            error_log('shGetCustomerPurchasedItems sales error: ' . $e->getMessage());
+        }
+
+        // 2. Rental Bookings (`rental_bookings`) — ONLY Paid & Confirmed
+        try {
+            $sqlRentals = "
+                SELECT
+                    rb.id AS order_id,
+                    COALESCE(NULLIF(rb.booking_number, ''), CONCAT('SHR-', rb.id)) AS order_ref,
+                    'rental' AS order_type,
+                    rb.booking_status AS order_status,
+                    rb.payment_status AS payment_status,
+                    rb.created_at AS ordered_at,
+                    rb.start_date,
+                    rb.end_date,
+                    rb.security_deposit,
+                    rb.product_id,
+                    1 AS quantity,
+                    rb.rental_charge AS item_price,
+                    COALESCE(NULLIF(p.title, ''), CONCAT('Product #', rb.product_id)) AS product_title,
+                    COALESCE(
+                        NULLIF(p.image_url, ''),
+                        (SELECT pi.image_path FROM `product_images` pi
+                         WHERE pi.product_id = rb.product_id
+                         ORDER BY pi.is_primary DESC, pi.id ASC LIMIT 1),
+                        ''
+                    ) AS product_image,
+                    r.id AS review_id,
+                    r.rating AS review_rating,
+                    r.review_title AS review_title,
+                    r.review_text AS review_text
+                FROM `rental_bookings` rb
+                LEFT JOIN `products` p ON p.id = rb.product_id
+                LEFT JOIN `product_reviews` r
+                    ON r.product_id = rb.product_id
+                   AND r.customer_id = rb.customer_id
+                   AND r.order_type = 'rental'
+                   AND r.order_id = rb.id
+                WHERE rb.customer_id = :cid
+                  AND rb.product_id IS NOT NULL
+                  AND LOWER(TRIM(COALESCE(rb.payment_status, ''))) IN {$validPayments}
+                  AND LOWER(TRIM(COALESCE(rb.booking_status, ''))) IN {$validStatuses}
+                ORDER BY rb.id DESC
+            ";
+            $stmtRentals = $pdo->prepare($sqlRentals);
+            $stmtRentals->execute([':cid' => $customerId]);
+            foreach ($stmtRentals->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $purchased[] = $row;
+            }
+        } catch (Throwable $e) {
+            error_log('shGetCustomerPurchasedItems rentals error: ' . $e->getMessage());
+        }
+
+        return $purchased;
+    }
+}
+if (!function_exists('shValidateCustomerProductPurchase')) {
+    /**
+     * Validates whether a customer actually purchased/rented a specific product_id.
+     * Returns ['eligible' => bool, 'order_id' => int|null, 'order_type' => string, 'already_reviewed' => bool, 'review' => array|null]
+     */
+    function shValidateCustomerProductPurchase(PDO $pdo, int $customerId, int $productId): array {
+        $result = [
+            'eligible'         => false,
+            'order_id'         => null,
+            'order_type'       => 'sale',
+            'already_reviewed' => false,
+            'review'           => null,
+        ];
+        if ($customerId <= 0 || $productId <= 0) {
+            return $result;
+        }
+
+        $items = shGetCustomerPurchasedItems($pdo, $customerId);
+        foreach ($items as $it) {
+            if ((int)$it['product_id'] === $productId) {
+                $result['eligible']   = true;
+                $result['order_id']   = (int)$it['order_id'];
+                $result['order_type'] = (string)$it['order_type'];
+                if (!empty($it['review_id'])) {
+                    $result['already_reviewed'] = true;
+                    $result['review'] = [
+                        'id'     => (int)$it['review_id'],
+                        'rating' => (int)$it['review_rating'],
+                        'text'   => (string)$it['review_text'],
+                    ];
+                } else {
+                    // Prefer an unreviewed order instance if customer bought multiple times
+                    $result['already_reviewed'] = false;
+                    $result['review']           = null;
+                    break;
+                }
+            }
+        }
+        return $result;
+    }
+}
+
+// =========================================================================
+// BUILT-IN LIVE SEARCH SUGGESTIONS ENDPOINT (WITH PRODUCT IMAGES)
+// =========================================================================
 if (isset($_GET['ajax_search_suggest'])) {
     while (ob_get_level() > 0) {
         ob_end_clean();
@@ -122,10 +321,10 @@ if (isset($_GET['ajax_search_suggest'])) {
     exit;
 }
 
-$currentPage = basename($_SERVER['PHP_SELF']);
-$pageTitle   = $pageTitle ?? 'SH ORNATE — Beyond Adornment';
-$wishlistIds = $_SESSION['wishlist'] ?? [];
-$cartItems   = $_SESSION['cart'] ?? [];
+$currentPage  = basename($_SERVER['PHP_SELF']);
+$pageTitle    = $pageTitle ?? 'SH ORNATE — Beyond Adornment';
+$wishlistIds  = $_SESSION['wishlist'] ?? [];
+$cartItems    = $_SESSION['cart'] ?? [];
 $cartTotalQty = 0;
 if (is_array($cartItems)) {
     foreach ($cartItems as $ci) {
@@ -198,11 +397,25 @@ if ($customBodyFontUrl === null && strcasecmp($fontBody, $fontHeading) !== 0) {
     $googleFontFamilies[] = 'family=' . rawurlencode($fontBody) . ':wght@400;500;600;700';
 }
 
-$supportPhone     = trim((string)($siteSettings['business_email'] ?? $siteSettings['support_phone'] ?? '')) ? ($siteSettings['contact_number'] ?? '+91 98765 43210') : '+91 98765 43210';
-$supportEmail     = trim((string)($siteSettings['business_email'] ?? $siteSettings['support_email'] ?? '')) ?: 'support@shornate.in';
-$whatsappNumber   = preg_replace('/\D+/', '', (string)($siteSettings['whatsapp_number'] ?? '')) ?: '919876543210';
-$deliveryCity     = trim((string)($siteSettings['business_city'] ?? $siteSettings['delivery_city'] ?? '')) ?: 'Bengaluru';
-$deliveryRadius   = (int)($siteSettings['delivery_radius_km'] ?? 10) ?: 10;
+$supportPhone   = trim((string)($siteSettings['support_phone'] ?? $siteSettings['contact_number'] ?? '')) ?: '+91 98765 43210';
+$supportEmail   = trim((string)($siteSettings['business_email'] ?? $siteSettings['support_email'] ?? '')) ?: 'support@shornate.in';
+$whatsappNumber = preg_replace('/\D+/', '', (string)($siteSettings['whatsapp_number'] ?? '')) ?: '919876543210';
+$deliveryCity   = trim((string)($siteSettings['business_city'] ?? $siteSettings['delivery_city'] ?? '')) ?: 'Bengaluru';
+$deliveryRadius = (int)($siteSettings['delivery_radius_km'] ?? 10) ?: 10;
+
+$loggedCustomerId   = (int)($_SESSION['customer_id'] ?? 0);
+$loggedCustomerName = trim((string)($_SESSION['customer_name'] ?? ''));
+$firstName          = $loggedCustomerName !== '' ? explode(' ', $loggedCustomerName)[0] : 'Account';
+$nameInitial        = strtoupper(mb_substr($firstName, 0, 1));
+$purchasedItemsList = $loggedCustomerId > 0 ? shGetCustomerPurchasedItems($pdo, $loggedCustomerId) : [];
+$pendingReviewCount = 0;
+foreach ($purchasedItemsList as $pi) {
+    if (empty($pi['review_id'])) {
+        $pendingReviewCount++;
+    }
+}
+
+$baseSiteUrl = defined('SITE_URL') ? rtrim((string)SITE_URL, '/') : '';
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -219,6 +432,38 @@ $deliveryRadius   = (int)($siteSettings['delivery_radius_km'] ?? 10) ?: 10;
     <?php if (!empty($googleFontFamilies)): ?>
         <link href="https://fonts.googleapis.com/css2?<?= implode('&', $googleFontFamilies) ?>&display=swap" rel="stylesheet" />
     <?php endif; ?>
+
+    <!-- Global Organization & WebSite SearchAction JSON-LD Schema -->
+    <script type="application/ld+json">
+    <?= json_encode([
+        '@context' => 'https://schema.org',
+        '@graph'   => [
+            [
+                '@type'     => 'JewelryStore',
+                'name'      => 'SH ORNATE',
+                'slogan'    => 'Beyond Adornment',
+                'url'       => $baseSiteUrl !== '' ? $baseSiteUrl . '/index.php' : 'index.php',
+                'telephone' => $supportPhone,
+                'email'     => $supportEmail,
+                'areaServed'=> [
+                    '@type' => 'City',
+                    'name'  => $deliveryCity,
+                ],
+            ],
+            [
+                '@type'           => 'WebSite',
+                'name'            => 'SH ORNATE',
+                'url'             => $baseSiteUrl !== '' ? $baseSiteUrl . '/index.php' : 'index.php',
+                'potentialAction' => [
+                    '@type'       => 'SearchAction',
+                    'target'      => ($baseSiteUrl !== '' ? $baseSiteUrl . '/' : '') . 'rent.php?q={search_term_string}',
+                    'query-input' => 'required name=search_term_string',
+                ],
+            ],
+        ],
+    ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?>
+    </script>
+
     <script>
         tailwind.config = {
             theme: {
@@ -276,7 +521,7 @@ $deliveryRadius   = (int)($siteSettings['delivery_radius_km'] ?? 10) ?: 10;
             --sh-font-scale:  <?= (int)$fontScale ?>%;
         }
 
-        * {
+        *, *::before, *::after {
             box-sizing: border-box;
         }
 
@@ -658,6 +903,14 @@ $deliveryRadius   = (int)($siteSettings['delivery_radius_km'] ?? 10) ?: 10;
                 <span class="text-[#d6b66b] lg:hidden ml-0.5">(<?= $deliveryRadius ?> km)</span>
             </span>
             <div class="flex items-center gap-3.5 lg:gap-7 whitespace-nowrap">
+                <?php if ($loggedCustomerId > 0): ?>
+                    <a href="my-orders.php" class="flex items-center gap-1.5 hover:text-[#f0d48b] transition">
+                        <i class="bi bi-box-seam"></i> My Orders &amp; Reviews
+                        <?php if ($pendingReviewCount > 0): ?>
+                            <span class="px-1.5 py-0.5 rounded-full bg-[#c59638] text-[#042c28] text-[10px] font-extrabold leading-none"><?= $pendingReviewCount ?></span>
+                        <?php endif; ?>
+                    </a>
+                <?php endif; ?>
                 <button onclick="openAppointment()" class="flex items-center gap-1.5 hover:text-[#f0d48b] transition">
                     <i class="bi bi-calendar2-check"></i> Book Appointment
                 </button>
@@ -703,7 +956,7 @@ $deliveryRadius   = (int)($siteSettings['delivery_radius_km'] ?? 10) ?: 10;
                 </nav>
             </div>
 
-            <!-- Center Column: Mobile & Tablet Centered Brand Logo (Zero Overlap) -->
+            <!-- Center Column: Mobile & Tablet Centered Brand Logo -->
             <a href="index.php" class="lg:hidden flex items-center justify-center gap-1.5 px-1 text-center select-none">
                 <span class="w-6 h-6 sm:w-7 sm:h-7 rounded-full border border-[#d9b75e] bg-[#042d29]/80 grid place-items-center text-[#f0d48b] display text-[11px] sm:text-xs font-bold shrink-0">
                     SH
@@ -741,19 +994,12 @@ $deliveryRadius   = (int)($siteSettings['delivery_radius_km'] ?? 10) ?: 10;
                     <i class="bi bi-search"></i>
                 </button>
 
-                <?php
-                $loggedCustomerId   = (int)($_SESSION['customer_id'] ?? 0);
-                $loggedCustomerName = trim((string)($_SESSION['customer_name'] ?? ''));
-                $firstName          = $loggedCustomerName !== '' ? explode(' ', $loggedCustomerName)[0] : 'Account';
-                $nameInitial        = strtoupper(mb_substr($firstName, 0, 1));
-                ?>
-
                 <?php if ($loggedCustomerId > 0): ?>
                     <!-- Compact Logged-In User Pill & Readable Dropdown -->
                     <div class="relative" id="customerMenuWrap">
                         <button type="button"
                             onclick="toggleCustomerDropdown(event)"
-                            class="inline-flex items-center gap-1 pl-1 pr-2 sm:pr-2.5 py-0.5 sm:py-1 rounded-full bg-[#042c28] hover:bg-[#03221f] text-[#f7e6b7] border border-[#c59638]/80 text-xs font-semibold shadow-xs transition">
+                            class="relative inline-flex items-center gap-1 pl-1 pr-2 sm:pr-2.5 py-0.5 sm:py-1 rounded-full bg-[#042c28] hover:bg-[#03221f] text-[#f7e6b7] border border-[#c59638]/80 text-xs font-semibold shadow-xs transition">
                             <span class="w-6 h-6 rounded-full bg-[#c59638] text-[#042c28] font-bold text-[11px] grid place-items-center shrink-0">
                                 <?= htmlspecialchars($nameInitial) ?>
                             </span>
@@ -764,13 +1010,24 @@ $deliveryRadius   = (int)($siteSettings['delivery_radius_km'] ?? 10) ?: 10;
                         </button>
 
                         <div id="customerDropdown"
-                            class="hidden absolute right-0 mt-2 w-56 rounded-2xl shadow-2xl border border-[#eadfc9] py-2 z-50 text-xs">
+                            class="hidden absolute right-0 mt-2 w-60 rounded-2xl shadow-2xl border border-[#eadfc9] py-2 z-50 text-xs">
                             <div class="px-4 py-2.5 border-b border-[#f0e6d2] bg-[#fffaf0]/60">
                                 <p class="dd-name font-bold text-[13px] truncate"><?= htmlspecialchars($loggedCustomerName) ?></p>
                                 <?php if (!empty($_SESSION['customer_email'])): ?>
                                     <p class="dd-email text-[11px] truncate mt-0.5"><?= htmlspecialchars($_SESSION['customer_email']) ?></p>
                                 <?php endif; ?>
                             </div>
+                            <a href="my-orders.php" class="dd-link flex items-center justify-between gap-2 px-4 py-2.5 font-semibold transition">
+                                <span class="flex items-center gap-2.5">
+                                    <i class="bi bi-box-seam text-[#07564c]"></i>
+                                    <span>My Orders &amp; Reviews</span>
+                                </span>
+                                <?php if ($pendingReviewCount > 0): ?>
+                                    <span class="px-1.5 py-0.5 rounded-full bg-[#c59638] text-[#042c28] text-[10px] font-extrabold leading-none">
+                                        <?= $pendingReviewCount ?>
+                                    </span>
+                                <?php endif; ?>
+                            </a>
                             <a href="wishlist.php" class="dd-link flex items-center gap-2.5 px-4 py-2.5 font-medium transition">
                                 <i class="bi bi-heart text-[#a87925]"></i>
                                 <span>My Wishlist (<?= count($wishlistIds) ?>)</span>
@@ -863,6 +1120,9 @@ $deliveryRadius   = (int)($siteSettings['delivery_radius_km'] ?? 10) ?: 10;
                 <a class="popup-link" href="rent.php"><i class="bi bi-gem"></i><span>Rent Jewellery</span></a>
                 <a class="popup-link" href="rent.php?mode=sale"><i class="bi bi-bag-check"></i><span>Buy Jewellery</span></a>
                 <a class="popup-link" href="index.php#collections" onclick="closeNavPopup()"><i class="bi bi-grid-3x3-gap"></i><span>Collections</span></a>
+                <?php if ($loggedCustomerId > 0): ?>
+                    <a class="popup-link" href="my-orders.php"><i class="bi bi-box-seam"></i><span>My Orders &amp; Reviews</span></a>
+                <?php endif; ?>
                 <a class="popup-link" href="wishlist.php"><i class="bi bi-heart"></i><span>Wishlist</span></a>
                 <a class="popup-link" href="cart.php"><i class="bi bi-bag"></i><span>Shopping Cart</span></a>
                 <a class="popup-link" href="offers.php"><i class="bi bi-tag"></i><span>Offers</span></a>

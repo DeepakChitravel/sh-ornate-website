@@ -81,6 +81,42 @@ try {
     }
 } catch (Throwable $e) {}
 
+// Preload REAL approved review aggregates per product (only show reviews when present)
+$productReviewStatsMap = [];
+foreach (['product_reviews', 'reviews', 'customer_reviews'] as $revTbl) {
+    try {
+        if ($pdo->query("SHOW TABLES LIKE '$revTbl'")->fetchColumn()) {
+            $revCols = $pdo->query("SHOW COLUMNS FROM `$revTbl`")->fetchAll(PDO::FETCH_COLUMN);
+            $pidCol  = in_array('product_id', $revCols, true) ? 'product_id' : null;
+            $ratCol  = in_array('rating', $revCols, true) ? 'rating' : (in_array('stars', $revCols, true) ? 'stars' : null);
+            if ($pidCol && $ratCol) {
+                $whereCond = "`$ratCol` > 0";
+                if (in_array('status', $revCols, true)) {
+                    $whereCond .= " AND (`status` IN ('approved','active','published','1',1))";
+                } elseif (in_array('is_approved', $revCols, true)) {
+                    $whereCond .= " AND `is_approved` = 1";
+                }
+                $rows = $pdo->query("
+                    SELECT `$pidCol` AS pid, ROUND(AVG(`$ratCol`), 1) AS avg_rating, COUNT(*) AS cnt
+                    FROM `$revTbl`
+                    WHERE $whereCond
+                    GROUP BY `$pidCol`
+                ")->fetchAll(PDO::FETCH_ASSOC);
+
+                foreach ($rows as $r) {
+                    $productReviewStatsMap[(int)$r['pid']] = [
+                        'rating' => (float)$r['avg_rating'],
+                        'count'  => (int)$r['cnt'],
+                    ];
+                }
+                if (!empty($productReviewStatsMap)) {
+                    break;
+                }
+            }
+        }
+    } catch (Throwable $e) {}
+}
+
 // Parse & Filter Active Hero Banners from `site_settings`
 $fallbackBanners = [
     [
@@ -118,8 +154,10 @@ function formatStoreDurationLabel(int $days): string {
     return '/ ' . $days . ' Days';
 }
 
-// Helper: Normalize product fields across admin & storefront schemas (SKU omitted)
+// Helper: Normalize product fields across admin & storefront schemas (real reviews only)
 function extractProductDisplayData(array $p): array {
+    global $productReviewStatsMap;
+
     $rawImg   = $p['image_url'] ?? $p['primary_image'] ?? $p['image'] ?? '';
     $rent     = (float)($p['rental_rate_per_day'] ?? $p['rental_price'] ?? $p['rent_price'] ?? 0);
     $durDays  = max(1, (int)($p['rental_duration_days'] ?? 3));
@@ -129,14 +167,24 @@ function extractProductDisplayData(array $p): array {
     $unitCnt  = max((int)($p['physical_units_count'] ?? 0), $stock);
     $mode     = strtolower((string)($p['listing_type'] ?? $p['product_type'] ?? ''));
     $catSec   = strtolower((string)($p['category_section'] ?? ''));
-    $pid      = (int)($p['id'] ?? 1);
+    $pid      = (int)($p['id'] ?? 0);
 
-    $ratingVal   = isset($p['rating']) && (float)$p['rating'] > 0
-        ? number_format((float)$p['rating'], 1)
-        : number_format(4.6 + (($pid % 4) * 0.1), 1);
-    $reviewCount = isset($p['review_count']) && (int)$p['review_count'] > 0
-        ? (int)$p['review_count']
-        : (28 + (($pid * 19) % 85));
+    $ratingFloat = 0.0;
+    $reviewCount = 0;
+
+    if ($pid > 0 && isset($productReviewStatsMap[$pid]) && $productReviewStatsMap[$pid]['count'] > 0) {
+        $ratingFloat = (float)$productReviewStatsMap[$pid]['rating'];
+        $reviewCount = (int)$productReviewStatsMap[$pid]['count'];
+    } else {
+        $dbRating = (float)($p['rating'] ?? $p['avg_rating'] ?? 0);
+        $dbCount  = (int)($p['review_count'] ?? $p['reviews_count'] ?? 0);
+        if ($dbRating > 0 && $dbCount > 0) {
+            $ratingFloat = $dbRating;
+            $reviewCount = $dbCount;
+        }
+    }
+
+    $hasReviews = ($reviewCount > 0 && $ratingFloat > 0);
 
     return [
         'imgUrl'      => getValidImage($rawImg),
@@ -150,7 +198,9 @@ function extractProductDisplayData(array $p): array {
         'forRent'     => ($mode === 'rental' || $catSec === 'rental' || $rent > 0),
         'forSale'     => ($mode === 'sale' || $catSec === 'sale' || $sale > 0),
         'title'       => $p['title'] ?? ($p['name'] ?? 'Jewellery Piece'),
-        'rating'      => $ratingVal,
+        'description' => trim(strip_tags((string)($p['description'] ?? $p['short_description'] ?? ''))),
+        'hasReviews'  => $hasReviews,
+        'rating'      => $hasReviews ? number_format($ratingFloat, 1) : null,
         'reviewCount' => $reviewCount,
     ];
 }
@@ -170,7 +220,7 @@ function formatCategoryTwoLines(string $name): array {
 }
 
 // Reusable Centered Gold Ornament Heading
-function renderGoldSectionHeading(string $title, string $viewAllUrl, string $viewAllText = 'View All', string $subtitle = ''): void {
+function renderGoldSectionHeading(string $title, string $viewAllUrl = '', string $viewAllText = 'View All', string $subtitle = ''): void {
     ?>
     <div class="relative flex flex-col sm:flex-row items-center justify-center mb-5 sm:mb-7 px-2">
         <div class="text-center">
@@ -199,11 +249,13 @@ function renderGoldSectionHeading(string $title, string $viewAllUrl, string $vie
             <?php endif; ?>
         </div>
 
-        <a href="<?= htmlspecialchars($viewAllUrl) ?>"
-           class="mt-2 sm:mt-0 sm:absolute sm:right-2 inline-flex items-center gap-1 text-xs sm:text-sm font-bold text-[#7c2330] hover:text-[#a87925] transition">
-            <span><?= htmlspecialchars($viewAllText) ?></span>
-            <i class="bi bi-chevron-right text-[11px]"></i>
-        </a>
+        <?php if ($viewAllUrl !== ''): ?>
+            <a href="<?= htmlspecialchars($viewAllUrl) ?>"
+               class="mt-2 sm:mt-0 sm:absolute sm:right-2 inline-flex items-center gap-1 text-xs sm:text-sm font-bold text-[#7c2330] hover:text-[#a87925] transition">
+                <span><?= htmlspecialchars($viewAllText) ?></span>
+                <i class="bi bi-chevron-right text-[11px]"></i>
+            </a>
+        <?php endif; ?>
     </div>
     <?php
 }
@@ -310,6 +362,95 @@ $sellingLatestCollections = $pdo->query("
     LIMIT 10
 ")->fetchAll();
 
+// 7. FETCH FAQs FROM DB IF AVAILABLE, OTHERWISE USE CURATED SH ORNATE FAQs
+$homeFaqs = [];
+foreach (['faqs', 'site_faqs', 'store_faqs'] as $faqTbl) {
+    try {
+        if ($pdo->query("SHOW TABLES LIKE '$faqTbl'")->fetchColumn()) {
+            $faqCols = $pdo->query("SHOW COLUMNS FROM `$faqTbl`")->fetchAll(PDO::FETCH_COLUMN);
+            $qCol    = in_array('question', $faqCols, true) ? 'question' : (in_array('title', $faqCols, true) ? 'title' : null);
+            $aCol    = in_array('answer', $faqCols, true) ? 'answer' : (in_array('content', $faqCols, true) ? 'content' : null);
+            if ($qCol && $aCol) {
+                $faqWhere = in_array('status', $faqCols, true)
+                    ? "WHERE `status` = 1"
+                    : (in_array('is_active', $faqCols, true) ? "WHERE `is_active` = 1" : "");
+                $faqOrder = in_array('sort_order', $faqCols, true)
+                    ? "ORDER BY `sort_order` ASC, `id` ASC"
+                    : "ORDER BY `id` ASC";
+                $rows = $pdo->query("SELECT `$qCol` AS q, `$aCol` AS a FROM `$faqTbl` $faqWhere $faqOrder LIMIT 12")->fetchAll(PDO::FETCH_ASSOC);
+                foreach ($rows as $row) {
+                    if (trim((string)$row['q']) !== '' && trim((string)$row['a']) !== '') {
+                        $homeFaqs[] = [
+                            'question' => trim((string)$row['q']),
+                            'answer'   => trim((string)$row['a']),
+                        ];
+                    }
+                }
+                if (!empty($homeFaqs)) {
+                    break;
+                }
+            }
+        }
+    } catch (Throwable $e) {}
+}
+
+if (empty($homeFaqs) && !empty($siteSettings['home_faqs'])) {
+    $decodedFaqs = json_decode((string)$siteSettings['home_faqs'], true);
+    if (is_array($decodedFaqs)) {
+        foreach ($decodedFaqs as $item) {
+            $q = trim((string)($item['question'] ?? $item['q'] ?? ''));
+            $a = trim((string)($item['answer'] ?? $item['a'] ?? ''));
+            if ($q !== '' && $a !== '') {
+                $homeFaqs[] = ['question' => $q, 'answer' => $a];
+            }
+        }
+    }
+}
+
+if (empty($homeFaqs)) {
+    $homeFaqs = [
+        [
+            'question' => 'How does jewellery rental work at SH ORNATE?',
+            'answer'   => 'Browse our Rental Collections, select your preferred piece, pick your event start date and rental duration, and complete your booking online. Your jewellery is delivered sanitized and event-ready before your occasion, and scheduled for pickup once your rental period ends.'
+        ],
+        [
+            'question' => 'Is the security deposit fully refundable?',
+            'answer'   => 'Yes. The refundable security deposit is returned in full to your original payment method once the rented jewellery set is received back and passes our standard quality inspection with all original pieces intact.'
+        ],
+        [
+            'question' => 'How is rented jewellery sanitized and maintained?',
+            'answer'   => 'Every piece undergoes multi-stage UV and skin-safe jewellery sanitization, polish inspection, and protective velvet box packaging after each return so you receive a spotless, radiant set every time.'
+        ],
+        [
+            'question' => 'Can I buy jewellery outright instead of renting?',
+            'answer'   => 'Yes! Explore our Selling Categories and New Arrivals — Selling sections to purchase handcrafted bridal, festive, and everyday artificial jewellery directly for your personal collection.'
+        ],
+        [
+            'question' => 'How far in advance should I book bridal or festive sets?',
+            'answer'   => 'We recommend reserving bridal chokers, rani haars, and multi-piece sets 2 to 4 weeks prior to your wedding or event date to guarantee availability for your preferred dates.'
+        ],
+        [
+            'question' => 'How do Complimentary Gifts work on orders?',
+            'answer'   => 'Qualifying rental and purchase orders unlock complimentary jewellery gift tiers based on your cart value. You can choose your preferred gift category on the Offers page, and SH ORNATE curates the exact surprise piece for you.'
+        ],
+    ];
+}
+
+// Resolve FAQ Showcase Image (from site_settings, hero banner, or featured category)
+$faqShowcaseImg = getValidImage($siteSettings['faq_banner_image'] ?? ($siteSettings['faq_image'] ?? ''));
+if ($faqShowcaseImg === null && !empty($heroBanners[0]['resolved_image'])) {
+    $faqShowcaseImg = $heroBanners[0]['resolved_image'];
+}
+if ($faqShowcaseImg === null) {
+    foreach (array_merge($rentalCategories, $sellingCategories) as $catItem) {
+        $candidateImg = getValidImage($catItem['image'] ?? '');
+        if ($candidateImg !== null) {
+            $faqShowcaseImg = $candidateImg;
+            break;
+        }
+    }
+}
+
 /**
  * Reusable Category Card Renderer
  */
@@ -368,7 +509,8 @@ function renderCategoryShowcaseCard(array $cat, string $mode): void {
 }
 
 /**
- * Clean Luxury Product Card Renderer (Dynamic Typography & Responsive Sizing)
+ * Clean Luxury Product Card Renderer
+ * Matches reference screenshot: clean sans-serif 1-line title on mobile & desktop, crisp spacing, real reviews only
  */
 function renderJewelleryCard(array $p, string $contextMode, array $wishlistIds, bool $isCarouselItem = false): void {
     $d        = extractProductDisplayData($p);
@@ -378,9 +520,9 @@ function renderJewelleryCard(array $p, string $contextMode, array $wishlistIds, 
         : '';
     ?>
     <article class="product-card sh-product-card <?= $wrapCls ?> border border-[#eadfc9] rounded-2xl overflow-hidden flex flex-col justify-between shadow-2xs hover:shadow-md transition-shadow duration-300">
-        <div>
+        <div class="min-w-0">
             <!-- Square Rounded Image Box with Top-Right Heart Icon -->
-            <div class="product-img group/img relative aspect-square cursor-pointer bg-[#f5ecdc] m-2.5 sm:m-3 rounded-xl overflow-hidden" onclick="window.location='product.php?id=<?= (int)$p['id'] ?>'">
+            <div class="product-img group/img relative aspect-square cursor-pointer bg-[#f5ecdc] m-2 sm:m-3 rounded-xl overflow-hidden" onclick="window.location='product.php?id=<?= (int)$p['id'] ?>'">
                 <?php if ($d['imgUrl'] !== null): ?>
                     <img src="<?= htmlspecialchars($d['imgUrl']) ?>"
                          alt="<?= htmlspecialchars($d['title']) ?>"
@@ -400,41 +542,44 @@ function renderJewelleryCard(array $p, string $contextMode, array $wishlistIds, 
                 <!-- Wishlist Heart Button -->
                 <button type="button" onclick="event.stopPropagation(); toggleWishlist(<?= (int)$p['id'] ?>, this)"
                         aria-label="Add to Wishlist"
-                        class="absolute top-2.5 right-2.5 z-10 w-8 h-8 sm:w-9 sm:h-9 bg-white/95 rounded-full text-sm sm:text-base grid place-items-center shadow-sm hover:bg-[#fdf0f3] transition">
+                        class="absolute top-2 right-2 sm:top-2.5 sm:right-2.5 z-10 w-7 h-7 sm:w-9 sm:h-9 bg-white/95 rounded-full text-xs sm:text-base grid place-items-center shadow-sm hover:bg-[#fdf0f3] transition">
                     <i class="<?= $isWished ? 'bi bi-heart-fill text-rose-500' : 'bi bi-heart text-stone-800' ?>"></i>
                 </button>
             </div>
 
-            <!-- Product Title (Heading Font), Star Rating & Pricing (Body Font) -->
-            <div class="px-3 sm:px-4 pt-1 pb-2.5">
+            <!-- Product Title (Clean Sans-Serif Body Font, Strictly 1 Line), Optional Star Rating & Pricing -->
+            <div class="px-2.5 sm:px-4 pt-0.5 pb-2 min-w-0">
                 <a href="product.php?id=<?= (int)$p['id'] ?>"
-                   class="sh-product-title sh-card-heading text-base sm:text-lg lg:text-[1.15rem] font-bold leading-snug hover:text-[#a87925] transition block line-clamp-1">
+                   title="<?= htmlspecialchars($d['title']) ?>"
+                   class="sh-product-title sh-card-body font-bold leading-snug hover:text-[#a87925] transition">
                     <?= htmlspecialchars($d['title']) ?>
                 </a>
 
-                <!-- Star Rating Row -->
-                <div class="sh-card-body flex items-center gap-1 mt-1 text-xs sm:text-sm">
-                    <i class="bi bi-star-fill text-[#f5b301]"></i>
-                    <span class="font-bold sh-product-title"><?= htmlspecialchars($d['rating']) ?></span>
-                    <span class="sh-product-meta opacity-75">(<?= (int)$d['reviewCount'] ?>)</span>
-                </div>
+                <?php if ($d['hasReviews']): ?>
+                    <!-- Star Rating Row (Rendered ONLY when product has actual reviews) -->
+                    <div class="sh-card-body flex items-center gap-1 mt-1 text-[11px] sm:text-sm">
+                        <i class="bi bi-star-fill text-[#f5b301]"></i>
+                        <span class="font-bold sh-product-title-inline"><?= htmlspecialchars((string)$d['rating']) ?></span>
+                        <span class="sh-product-meta opacity-75">(<?= (int)$d['reviewCount'] ?>)</span>
+                    </div>
+                <?php endif; ?>
 
                 <?php if ($contextMode === 'rental'): ?>
-                    <p class="sh-card-body font-bold text-[#8b2432] mt-1.5 text-base sm:text-lg leading-tight">
+                    <p class="sh-card-body font-bold text-[#8b2432] mt-1 text-[13px] sm:text-lg leading-tight">
                         ₹<?= number_format($d['rent']) ?>
-                        <span class="sh-product-title text-xs sm:text-sm font-semibold"><?= htmlspecialchars($d['durLabel']) ?></span>
+                        <span class="sh-product-title-inline text-[11px] sm:text-sm font-semibold"><?= htmlspecialchars($d['durLabel']) ?></span>
                     </p>
                     <?php if ($d['deposit'] > 0): ?>
-                        <p class="sh-card-body sh-product-meta text-xs opacity-75 mt-1 line-clamp-1">
+                        <p class="sh-card-body sh-product-meta sh-single-line-clamp text-[10.5px] sm:text-xs opacity-75 mt-0.5">
                             (Refundable Deposit ₹<?= number_format($d['deposit']) ?>)
                         </p>
                     <?php endif; ?>
                 <?php else: ?>
-                    <p class="sh-card-body font-bold text-[#8b2432] mt-1.5 text-base sm:text-lg leading-tight">
+                    <p class="sh-card-body font-bold text-[#8b2432] mt-1 text-[13px] sm:text-lg leading-tight">
                         ₹<?= number_format($d['sale']) ?>
-                        <span class="sh-product-meta text-xs sm:text-sm opacity-80 font-medium">Buy Price</span>
+                        <span class="sh-product-meta text-[11px] sm:text-sm opacity-80 font-medium">Buy Price</span>
                     </p>
-                    <p class="sh-card-body sh-product-meta text-xs opacity-75 mt-1">
+                    <p class="sh-card-body sh-product-meta sh-single-line-clamp text-[10.5px] sm:text-xs opacity-75 mt-0.5">
                         <?= $d['stock'] > 0 ? 'Ready to Dispatch' : 'Made to Order' ?>
                     </p>
                 <?php endif; ?>
@@ -442,9 +587,9 @@ function renderJewelleryCard(array $p, string $contextMode, array $wishlistIds, 
         </div>
 
         <!-- Full-Width Pill Button -->
-        <div class="px-3 sm:px-4 pb-3.5 sm:pb-4 pt-1">
+        <div class="px-2.5 sm:px-4 pb-2.5 sm:pb-4 pt-1">
             <a href="product.php?id=<?= (int)$p['id'] ?>"
-               class="sh-action-btn sh-card-body <?= $contextMode === 'sale' ? 'btn-gold font-bold' : 'btn-green font-semibold' ?> w-full rounded-full py-2.5 text-xs sm:text-sm flex items-center justify-center gap-1.5 transition hover:opacity-95 shadow-2xs">
+               class="sh-action-btn sh-card-body <?= $contextMode === 'sale' ? 'btn-gold font-bold' : 'btn-green font-semibold' ?> w-full rounded-full py-2 sm:py-2.5 text-xs sm:text-sm flex items-center justify-center gap-1.5 transition hover:opacity-95 shadow-2xs">
                 <span><?= $contextMode === 'sale' ? 'Buy Now' : 'Rent Now' ?></span>
             </a>
         </div>
@@ -521,12 +666,13 @@ h3,
 }
 
 /* 1. OVERALL SITE BACKGROUND & TEXT COLORS */
-#selling-showcase {
+#selling-showcase,
+#home-faq-section {
     background: var(--sh-site-bg) !important;
     color: var(--sh-site-text) !important;
 }
 
-/* 2. PRODUCT CARD BACKGROUND & TEXT COLORS + IMAGE-ONLY ZOOM */
+/* 2. PRODUCT CARD BACKGROUND & TEXT COLORS + REFERENCE-MATCHED 1-LINE TITLE */
 .sh-product-card,
 .product-card {
     background-color: var(--sh-product-bg) !important;
@@ -545,9 +691,32 @@ h3,
 .product-card .product-img:hover img {
     transform: scale(1.1) !important;
 }
-.sh-product-card .sh-product-title,
+.sh-product-card .sh-product-title {
+    color: var(--sh-product-text) !important;
+    font-family: var(--sh-font-body) !important;
+    font-size: 13.5px !important;
+    line-height: 1.35 !important;
+    display: block !important;
+    width: 100% !important;
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+}
+@media (min-width: 640px) {
+    .sh-product-card .sh-product-title {
+        font-size: 16.5px !important;
+    }
+}
+.sh-product-card .sh-product-title-inline,
 .sh-product-card .sh-product-meta {
     color: var(--sh-product-text) !important;
+}
+.sh-single-line-clamp {
+    display: block !important;
+    width: 100% !important;
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
 }
 
 /* 3. ACTION BUTTON COLORS (ADMIN CUSTOMIZABLE) */
@@ -639,6 +808,43 @@ h3,
     filter: brightness(1.05);
     box-shadow: 0 12px 24px -6px rgba(235, 190, 82, 0.5);
 }
+
+/* Smooth Animated FAQ Accordion (2-Col Desktop, 1-Col Mobile) */
+.sh-faq-card {
+    background-color: var(--sh-product-bg);
+    color: var(--sh-product-text);
+    border: 1px solid #e6d4b3;
+    transition: border-color 0.3s ease, box-shadow 0.3s ease, transform 0.25s ease;
+}
+.sh-faq-card:hover {
+    border-color: #d6ae5c;
+}
+.sh-faq-card.is-open {
+    border-color: var(--sh-gold);
+    box-shadow: 0 12px 28px -14px rgba(34, 22, 8, 0.24);
+}
+.sh-faq-panel {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transition: grid-template-rows 0.36s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.28s ease;
+}
+.sh-faq-card.is-open .sh-faq-panel {
+    grid-template-rows: 1fr;
+    opacity: 1;
+}
+.sh-faq-panel-inner {
+    overflow: hidden;
+}
+.sh-faq-icon {
+    transition: transform 0.34s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.25s ease, color 0.25s ease, border-color 0.25s ease;
+}
+.sh-faq-card.is-open .sh-faq-icon {
+    transform: rotate(180deg);
+    background-color: var(--sh-button-bg);
+    color: var(--sh-button-text);
+    border-color: var(--sh-button-bg);
+}
 </style>
 
 
@@ -664,7 +870,7 @@ h3,
             <!-- Banner Base Background -->
             <div class="absolute inset-0 bg-gradient-to-br from-[#063c37] via-[#04342f] to-[#021f1c]"></div>
 
-            <!-- Decorative Model / Jewellery Image (Sits Behind Text on Mobile, Right-Aligned on Desktop) -->
+            <!-- Decorative Model / Jewellery Image -->
             <?php if ($bgImg !== null): ?>
                 <div class="hero-banner-media absolute inset-0 md:inset-y-0 md:left-auto md:right-0 w-full md:w-[58%] lg:w-[56%] z-[1] pointer-events-none flex items-end justify-end">
                     <img src="<?= htmlspecialchars($bgImg) ?>"
@@ -747,7 +953,6 @@ h3,
     max-height: 100%;
 }
 
-/* Desktop Layout & Overlay */
 @media (min-width: 768px) {
     .hero-banner-content {
         max-width: 48%;
@@ -766,7 +971,6 @@ h3,
     }
 }
 
-/* Mobile Layout: Image Behind Text with Smooth Dark Readability Tint */
 @media (max-width: 767px) {
     #heroSlidesWrapper,
     .hero-slide {
@@ -849,7 +1053,7 @@ h3,
             <p class="display font-semibold text-xs sm:text-[15px] leading-snug mt-1.5 text-center" style="color: var(--sh-site-text);">Personalised<br>Styling Support</p>
         </div>
 
-        <!-- 5. Dedicated Customer Care (Centered on Mobile & Desktop) -->
+        <!-- 5. Dedicated Customer Care -->
         <div class="col-span-2 md:col-span-1 group cursor-default px-2 flex flex-col items-center justify-center text-center mx-auto w-full">
             <div class="w-9 h-9 sm:w-10 sm:h-10 mx-auto text-[#a87925] transition-transform duration-300 group-hover:scale-110">
                 <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full">
@@ -1084,7 +1288,7 @@ h3,
 <!-- ===================================================================== -->
 <!-- SECTION B: SELLING SHOWCASE                                           -->
 <!-- ===================================================================== -->
-<div id="selling-showcase" class="pt-10 sm:pt-12 pb-14 sm:pb-16 border-t border-[#ead8b3]/70 mt-8 sm:mt-10">
+<div id="selling-showcase" class="pt-10 sm:pt-12 pb-12 sm:pb-14 border-t border-[#ead8b3]/70 mt-8 sm:mt-10">
 
     <!-- B1. SELLING CATEGORIES -->
     <section class="max-w-[1440px] mx-auto px-3.5 sm:px-6 mb-12 sm:mb-14">
@@ -1188,6 +1392,219 @@ h3,
     </section>
 
 </div>
+
+<!-- ===================================================================== -->
+<!-- SECTION C: FREQUENTLY ASKED QUESTIONS (2-COLUMN DESKTOP + HERO IMAGE) -->
+<!-- ===================================================================== -->
+<?php if (!empty($homeFaqs)): ?>
+<section id="home-faq-section" class="pt-10 sm:pt-12 pb-14 sm:pb-16 border-t border-[#ead8b3]/70">
+    <div class="max-w-[1440px] mx-auto px-3.5 sm:px-6">
+        <?php renderGoldSectionHeading(
+            'Frequently Asked Questions',
+            '',
+            '',
+            'Everything you need to know about renting & buying jewellery at SH ORNATE'
+        ); ?>
+
+        <!-- Luxury FAQ Visual Showcase Banner with Image -->
+        <div class="rounded-2xl border border-[#cfa041]/80 bg-gradient-to-r from-[#063c37] via-[#04312c] to-[#02201d] text-[#fffdf9] overflow-hidden shadow-md mb-6 sm:mb-8">
+            <div class="grid grid-cols-1 lg:grid-cols-12 items-center">
+                <!-- Left / Top Jewellery Visual -->
+                <div class="lg:col-span-4 relative h-44 sm:h-52 lg:h-full min-h-[190px] bg-[#032622] overflow-hidden">
+                    <?php if ($faqShowcaseImg !== null): ?>
+                        <img src="<?= htmlspecialchars($faqShowcaseImg) ?>"
+                             alt="SH ORNATE Bridal & Festive Jewellery Concierge"
+                             class="w-full h-full object-cover object-center opacity-90"
+                             loading="lazy" />
+                        <div class="absolute inset-0 bg-gradient-to-t lg:bg-gradient-to-r from-transparent via-[#04312c]/35 to-[#04312c]"></div>
+                    <?php else: ?>
+                        <div class="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-gradient-to-br from-[#074d46] to-[#02201d]">
+                            <div class="w-16 h-16 rounded-full border-2 border-[#d6ae5c] grid place-items-center display text-2xl text-[#f3d48a] mb-2 shadow-inner">
+                                SH
+                            </div>
+                            <span class="display tracking-[0.25em] text-xs uppercase text-[#f3d48a]">SH ORNATE CONCIERGE</span>
+                        </div>
+                    <?php endif; ?>
+
+                    <span class="absolute top-3 left-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#063c37]/95 text-[#f3d48a] border border-[#c59638]/70 text-[11px] font-bold uppercase tracking-wider shadow-sm">
+                        <i class="bi bi-gem"></i> Styling &amp; Care Guide
+                    </span>
+                </div>
+
+                <!-- Right Concierge Info & Quick Highlights -->
+                <div class="lg:col-span-8 p-5 sm:p-7 lg:px-9 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                    <div class="max-w-2xl">
+                        <p class="uppercase tracking-[0.22em] text-[#e8c879] text-[11px] font-semibold mb-1">
+                            Bridal &amp; Festive Assistance
+                        </p>
+                        <h3 class="display text-xl sm:text-2xl lg:text-[1.7rem] font-semibold text-[#fdf6e7] leading-snug">
+                            Have Questions About Rentals, Deposits or Custom Sizing?
+                        </h3>
+                        <p class="text-xs sm:text-sm text-[#f5ebd2]/90 mt-1.5 leading-relaxed">
+                            Explore quick answers below on multi-stage sanitization, refundable security deposits, doorstep delivery, and outright jewellery purchases.
+                        </p>
+                    </div>
+
+                    <div class="shrink-0 flex flex-wrap sm:flex-col gap-2">
+                        <a href="rent.php?mode=rent"
+                           class="home-view-offers-pill inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-full text-xs sm:text-sm font-bold whitespace-nowrap">
+                            <span>Browse Rentals</span>
+                            <i class="bi bi-arrow-right text-xs"></i>
+                        </a>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 2 FAQs Per Row on Desktop (grid-cols-1 md:grid-cols-2), Smooth Expand/Collapse -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5 sm:gap-4 items-start" id="shFaqAccordionGrid">
+            <?php foreach ($homeFaqs as $fIdx => $faq):
+                $isInitiallyOpen = ($fIdx < 2);
+            ?>
+                <div class="sh-faq-card rounded-2xl overflow-hidden <?= $isInitiallyOpen ? 'is-open' : '' ?>"
+                     data-faq-item>
+                    <button type="button"
+                            onclick="toggleSmoothFaq(this)"
+                            aria-expanded="<?= $isInitiallyOpen ? 'true' : 'false' ?>"
+                            class="w-full flex items-center justify-between gap-3.5 px-4 sm:px-5 py-4 text-left cursor-pointer select-none">
+                        <span class="sh-card-heading font-semibold text-base sm:text-[1.08rem] lg:text-[1.15rem] leading-snug">
+                            <?= htmlspecialchars($faq['question']) ?>
+                        </span>
+                        <span class="sh-faq-icon shrink-0 w-7 h-7 sm:w-8 sm:h-8 rounded-full border border-[#d6ae5c]/80 text-[#a87925] grid place-items-center">
+                            <i class="bi bi-chevron-down text-xs sm:text-sm font-bold"></i>
+                        </span>
+                    </button>
+
+                    <div class="sh-faq-panel">
+                        <div class="sh-faq-panel-inner">
+                            <div class="px-4 sm:px-5 pb-4 sm:pb-5 pt-2.5 text-xs sm:text-sm lg:text-[15px] leading-relaxed opacity-85 border-t border-[#efe3cb]/60">
+                                <?= nl2br(htmlspecialchars($faq['answer'])) ?>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            <?php endforeach; ?>
+        </div>
+    </div>
+</section>
+<?php endif; ?>
+
+<?php
+// =========================================================================
+// JSON-LD STRUCTURED DATA: FAQPage SCHEMA & ItemList / Product SCHEMA
+// =========================================================================
+$baseSiteUrl = defined('SITE_URL') ? rtrim((string)SITE_URL, '/') : '';
+
+// 1. FAQPage Schema
+$faqSchemaEntities = [];
+foreach ($homeFaqs as $faq) {
+    $faqSchemaEntities[] = [
+        '@type' => 'Question',
+        'name'  => $faq['question'],
+        'acceptedAnswer' => [
+            '@type' => 'Answer',
+            'text'  => $faq['answer'],
+        ],
+    ];
+}
+
+// 2. Product ItemList Schema (Deduplicated across Rental & Selling showcases)
+$schemaProductsMap = [];
+foreach ($rentalNewArrivals as $p) {
+    $schemaProductsMap[(int)$p['id']] = ['row' => $p, 'mode' => 'rental'];
+}
+foreach ($rentalHighDemand as $p) {
+    if (!isset($schemaProductsMap[(int)$p['id']])) {
+        $schemaProductsMap[(int)$p['id']] = ['row' => $p, 'mode' => 'rental'];
+    }
+}
+foreach ($sellingNewArrivals as $p) {
+    if (!isset($schemaProductsMap[(int)$p['id']])) {
+        $schemaProductsMap[(int)$p['id']] = ['row' => $p, 'mode' => 'sale'];
+    }
+}
+foreach ($sellingLatestCollections as $p) {
+    if (!isset($schemaProductsMap[(int)$p['id']])) {
+        $schemaProductsMap[(int)$p['id']] = ['row' => $p, 'mode' => 'sale'];
+    }
+}
+
+$productListItems = [];
+$pos = 1;
+foreach ($schemaProductsMap as $pid => $entry) {
+    $pRow  = $entry['row'];
+    $pMode = $entry['mode'];
+    $d     = extractProductDisplayData($pRow);
+
+    $prodUrl = ($baseSiteUrl !== '' ? $baseSiteUrl . '/' : '') . 'product.php?id=' . $pid;
+    $price   = ($pMode === 'sale' && $d['sale'] > 0) ? $d['sale'] : ($d['rent'] > 0 ? $d['rent'] : $d['sale']);
+
+    $productNode = [
+        '@type'       => 'Product',
+        'name'        => $d['title'],
+        'url'         => $prodUrl,
+        'description' => $d['description'] !== '' ? $d['description'] : ($d['title'] . ' by SH ORNATE'),
+        'brand'       => [
+            '@type' => 'Brand',
+            'name'  => 'SH ORNATE',
+        ],
+        'offers'      => [
+            '@type'         => 'Offer',
+            'url'           => $prodUrl,
+            'priceCurrency' => 'INR',
+            'price'         => number_format((float)$price, 2, '.', ''),
+            'availability'  => ($pMode === 'sale' && $d['stock'] <= 0)
+                ? 'https://schema.org/PreOrder'
+                : 'https://schema.org/InStock',
+            'itemCondition' => 'https://schema.org/NewCondition',
+        ],
+    ];
+
+    if (!empty($pRow['category_name'])) {
+        $productNode['category'] = (string)$pRow['category_name'];
+    }
+    if ($d['imgUrl'] !== null) {
+        $productNode['image'] = [$d['imgUrl']];
+    }
+    if ($d['hasReviews']) {
+        $productNode['aggregateRating'] = [
+            '@type'       => 'AggregateRating',
+            'ratingValue' => (string)$d['rating'],
+            'reviewCount' => (int)$d['reviewCount'],
+            'bestRating'  => '5',
+            'worstRating' => '1',
+        ];
+    }
+
+    $productListItems[] = [
+        '@type'    => 'ListItem',
+        'position' => $pos++,
+        'item'     => $productNode,
+    ];
+}
+?>
+
+<?php if (!empty($faqSchemaEntities)): ?>
+<script type="application/ld+json">
+<?= json_encode([
+    '@context'   => 'https://schema.org',
+    '@type'      => 'FAQPage',
+    'mainEntity' => $faqSchemaEntities,
+], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT) ?>
+</script>
+<?php endif; ?>
+
+<?php if (!empty($productListItems)): ?>
+<script type="application/ld+json">
+<?= json_encode([
+    '@context'        => 'https://schema.org',
+    '@type'           => 'ItemList',
+    'name'            => 'SH ORNATE Featured Rental & Selling Jewellery Collections',
+    'numberOfItems'   => count($productListItems),
+    'itemListElement' => $productListItems,
+], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT) ?>
+</script>
+<?php endif; ?>
 
 <script>
 // ================= HERO 3-BANNER CAROUSEL CONTROLLER =================
@@ -1296,6 +1713,16 @@ function scrollCarouselTrack(trackId, direction) {
         left: direction * step,
         behavior: 'smooth'
     });
+}
+
+// ================= SMOOTH FAQ ACCORDION CONTROLLER =================
+function toggleSmoothFaq(btn) {
+    const card = btn.closest('[data-faq-item]');
+    if (!card) return;
+    const willOpen = !card.classList.contains('is-open');
+
+    card.classList.toggle('is-open', willOpen);
+    btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
 }
 
 window.addEventListener('DOMContentLoaded', updateCarouselControlsVisibility);
